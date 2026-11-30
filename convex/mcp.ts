@@ -118,6 +118,77 @@ const positiveMoneySchema = z
     description: "Positive amount in decimal currency (e.g. 32.5)",
   });
 
+const expenseGroupItemSchema = z.object({
+  title: z
+    .string()
+    .min(1)
+    .max(100)
+    .meta({ description: "Line item title (max 100 characters)" }),
+  value: moneySchema,
+  bucket: z.string().min(1).meta({ description: "Bucket name" }),
+  category: z.string().min(1).meta({ description: "Category name" }),
+  description: z.string().max(255).optional().meta({
+    description: "Optional line item notes (max 255 characters)",
+  }),
+});
+
+const expenseGroupFieldsSchema = z.object({
+  wallet: z.string().min(1).meta({ description: "Wallet name" }),
+  date: dateSchema.meta({ description: "Expense date (YYYY-MM-DD)" }),
+  source: z.string().max(100).optional().meta({
+    description: "Optional source, like the store name (max 100 characters)",
+  }),
+  description: z.string().max(255).optional().meta({
+    description: "Optional longer description (max 255 characters)",
+  }),
+  items: z
+    .array(expenseGroupItemSchema)
+    .min(1)
+    .meta({ description: "Line items making up the purchase" }),
+});
+
+function resolveExpenseGroupItems(
+  buckets: { _id: Id<"buckets">; name: string }[],
+  categories: { _id: Id<"categories">; name: string }[],
+  items: {
+    title: string;
+    value: number;
+    bucket: string;
+    category: string;
+    description?: string;
+  }[],
+) {
+  return items.map((item, index) => {
+    const bucket = findByName(buckets, item.bucket);
+    if (!bucket) {
+      throw new ConvexError(
+        `Item ${index + 1}: ${unknownMessage("bucket", item.bucket, buckets)}`,
+      );
+    }
+
+    const category = findByName(categories, item.category);
+    if (!category) {
+      throw new ConvexError(
+        `Item ${index + 1}: ${unknownMessage(
+          "category",
+          item.category,
+          categories,
+        )}`,
+      );
+    }
+
+    return {
+      bucketId: bucket._id,
+      bucketName: bucket.name,
+      categoryId: category._id,
+      categoryName: category.name,
+      title: item.title,
+      value: decimalToCents(item.value),
+      description: item.description?.trim() || undefined,
+    };
+  });
+}
+
 interface McpTool extends Tool {
   call: (rawArgs: unknown) => Promise<unknown>;
 }
@@ -581,6 +652,131 @@ export const mcpHandler = httpAction(async (ctx, request) => {
       },
     }),
     defineTool({
+      name: "register_expense_group",
+      description:
+        "Register an expense group: a single purchase split into several line items. Wallet, bucket and category are matched by name, case-insensitively; call the list tools first to get valid names. The group and its line items decrease the wallet and bucket balances; negative line item values act as refunds. Values are decimal currency (32.5 means 32.50).",
+      args: expenseGroupFieldsSchema,
+      handler: async (args) => {
+        const [wallets, buckets, categories] = await Promise.all([
+          ctx.runQuery(internal.wallets.getWalletsInternal, { userId }),
+          ctx.runQuery(internal.buckets.getBucketsInternal, { userId }),
+          ctx.runQuery(internal.categories.getCategoriesInternal, { userId }),
+        ]);
+
+        const wallet = findByName(wallets, args.wallet);
+        if (!wallet) {
+          throw new ConvexError(unknownMessage("wallet", args.wallet, wallets));
+        }
+
+        const source = args.source?.trim() ?? "";
+        const description = args.description?.trim() || undefined;
+        const items = resolveExpenseGroupItems(buckets, categories, args.items);
+
+        const groupId = await ctx.runMutation(
+          internal.expense_groups.createExpenseGroupInternal,
+          {
+            userId,
+            walletId: wallet._id,
+            date: args.date,
+            source,
+            description,
+            items: items.map((item) => ({
+              bucketId: item.bucketId,
+              categoryId: item.categoryId,
+              title: item.title,
+              value: item.value,
+              description: item.description,
+            })),
+          },
+        );
+
+        return {
+          id: groupId,
+          date: args.date,
+          wallet: wallet.name,
+          source,
+          description: description ?? "",
+          total: centsToDecimal(
+            items.reduce((sum, item) => sum + item.value, 0),
+          ),
+          itemCount: items.length,
+          items: items.map((item) => ({
+            title: item.title,
+            value: centsToDecimal(item.value),
+            bucket: item.bucketName,
+            category: item.categoryName,
+            description: item.description ?? "",
+          })),
+        };
+      },
+    }),
+    defineTool({
+      name: "update_expense_group",
+      description:
+        "Update an existing expense group by replacing its wallet, date, source, description and line items. Wallet, bucket and category are matched by name, case-insensitively; call the list tools first to get valid names. Use list_expense_groups to find the group id. Balances are adjusted for the old and new line items.",
+      args: expenseGroupFieldsSchema.extend({
+        id: z.string().min(1).meta({
+          description: "Expense group id, as returned by list_expense_groups",
+        }),
+      }),
+      handler: async (args) => {
+        const id = args.id as Id<"expenseGroups">;
+
+        const [wallets, buckets, categories] = await Promise.all([
+          ctx.runQuery(internal.wallets.getWalletsInternal, { userId }),
+          ctx.runQuery(internal.buckets.getBucketsInternal, { userId }),
+          ctx.runQuery(internal.categories.getCategoriesInternal, { userId }),
+        ]);
+
+        const wallet = findByName(wallets, args.wallet);
+        if (!wallet) {
+          throw new ConvexError(unknownMessage("wallet", args.wallet, wallets));
+        }
+
+        const source = args.source?.trim() ?? "";
+        const description = args.description?.trim() || undefined;
+        const items = resolveExpenseGroupItems(buckets, categories, args.items);
+
+        await ctx.runMutation(
+          internal.expense_groups.updateExpenseGroupInternal,
+          {
+            userId,
+            id,
+            walletId: wallet._id,
+            date: args.date,
+            source,
+            description,
+            items: items.map((item) => ({
+              bucketId: item.bucketId,
+              categoryId: item.categoryId,
+              title: item.title,
+              value: item.value,
+              description: item.description,
+            })),
+          },
+        );
+
+        return {
+          id: args.id,
+          date: args.date,
+          wallet: wallet.name,
+          source,
+          description: description ?? "",
+          total: centsToDecimal(
+            items.reduce((sum, item) => sum + item.value, 0),
+          ),
+          itemCount: items.length,
+          items: items.map((item) => ({
+            title: item.title,
+            value: centsToDecimal(item.value),
+            bucket: item.bucketName,
+            category: item.categoryName,
+            description: item.description ?? "",
+          })),
+        };
+      },
+    }),
+    defineTool({
       name: "register_earning",
       description:
         "Register an earning (income). The wallet is matched by name, case-insensitively; call list_wallets first to get valid names. The value must be positive and decimal currency (32.5 means 32.50). It increases the wallet balance and is allocated to your buckets according to their budgets, which must total 100%.",
@@ -731,7 +927,7 @@ export const mcpHandler = httpAction(async (ctx, request) => {
     {
       capabilities: { tools: { listChanged: false } },
       instructions:
-        "Troney is a personal finance tracker. Use the list_* tools to look up valid wallet, bucket and category names before registering expenses or earnings. Grouped purchases appear in list_expense_groups and as individual line items in list_expenses (non-null groupId). Earnings are allocated to buckets according to their budgets. All money values in tool inputs and outputs are decimal currency numbers (32.5 means 32.50); dates are YYYY-MM-DD strings.",
+        "Troney is a personal finance tracker. Use the list_* tools to look up valid wallet, bucket and category names before registering expenses or earnings. Use register_expense_group or update_expense_group for a single purchase split into several line items; grouped purchases also appear as individual lines in list_expenses (non-null groupId). Earnings are allocated to buckets according to their budgets. All money values in tool inputs and outputs are decimal currency numbers (32.5 means 32.50); dates are YYYY-MM-DD strings.",
     },
   );
 

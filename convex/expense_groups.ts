@@ -1,7 +1,14 @@
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import { internalQuery, mutation, query } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
 import { requireAuth } from "./auth";
 
 export const getExpenseGroups = query({
@@ -216,6 +223,22 @@ export const getExpenseGroupItems = query({
   },
 });
 
+type ExpenseGroupItem = {
+  bucketId: Id<"buckets">;
+  categoryId: Id<"categories">;
+  title: string;
+  value: number;
+  description?: string;
+};
+
+type ExpenseGroupFields = {
+  walletId: Id<"wallets">;
+  date: string;
+  source: string;
+  description?: string;
+  items: ExpenseGroupItem[];
+};
+
 const expenseGroupItemValidator = v.object({
   bucketId: v.id("buckets"),
   categoryId: v.id("categories"),
@@ -224,218 +247,242 @@ const expenseGroupItemValidator = v.object({
   description: v.optional(v.string()),
 });
 
+const expenseGroupArgs = {
+  walletId: v.id("wallets"),
+  date: v.string(),
+  source: v.string(),
+  description: v.optional(v.string()),
+  items: v.array(expenseGroupItemValidator),
+};
+
+function validateExpenseGroup(fields: ExpenseGroupFields): ExpenseGroupFields {
+  const source = fields.source.trim();
+  if (source.length > 100)
+    throw new ConvexError("Source must be 100 characters or less");
+
+  if (fields.items.length < 1)
+    throw new ConvexError("At least one item is required");
+
+  const description = fields.description?.trim();
+  if (description && description.length > 255)
+    throw new ConvexError("Description must be 255 characters or less");
+
+  const items = fields.items.map((item) => {
+    const title = item.title.trim();
+    if (title.length < 1) throw new ConvexError("Item title is required");
+    if (title.length > 100)
+      throw new ConvexError("Item title must be 100 characters or less");
+
+    return {
+      ...item,
+      title,
+      description: item.description?.trim() || undefined,
+    };
+  });
+
+  return {
+    ...fields,
+    source,
+    description: description || undefined,
+    items,
+  };
+}
+
+async function validateExpenseGroupTargets(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  fields: ExpenseGroupFields,
+) {
+  const wallet = await ctx.db.get(fields.walletId);
+  if (!wallet || wallet.userId !== userId) {
+    throw new ConvexError("Please select a valid wallet");
+  }
+
+  for (const item of fields.items) {
+    const bucket = await ctx.db.get(item.bucketId);
+    if (!bucket || bucket.userId !== userId) {
+      throw new ConvexError("Please select a valid bucket");
+    }
+
+    const category = await ctx.db.get(item.categoryId);
+    if (!category || category.userId !== userId) {
+      throw new ConvexError("Please select a valid category");
+    }
+  }
+
+  return wallet;
+}
+
+async function createExpenseGroupForUser(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  fields: ExpenseGroupFields,
+) {
+  const group = validateExpenseGroup(fields);
+  const wallet = await validateExpenseGroupTargets(ctx, userId, group);
+
+  const groupId = await ctx.db.insert("expenseGroups", {
+    userId,
+    walletId: group.walletId,
+    date: group.date,
+    source: group.source,
+    description: group.description,
+  });
+
+  const totalValue = group.items.reduce((sum, item) => sum + item.value, 0);
+
+  for (const item of group.items) {
+    await ctx.db.insert("expenses", {
+      userId,
+      walletId: group.walletId,
+      bucketId: item.bucketId,
+      categoryId: item.categoryId,
+      groupId,
+      title: item.title,
+      description: item.description || "",
+      value: item.value,
+      source: group.source,
+      date: group.date,
+    });
+
+    const bucket = await ctx.db.get(item.bucketId);
+    if (bucket) {
+      await ctx.db.patch(item.bucketId, {
+        balance: bucket.balance - item.value,
+      });
+    }
+  }
+
+  await ctx.db.patch(group.walletId, {
+    balance: wallet.balance - totalValue,
+  });
+
+  return groupId;
+}
+
+async function updateExpenseGroupForUser(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  id: Id<"expenseGroups">,
+  fields: ExpenseGroupFields,
+) {
+  const existing = await ctx.db.get(id);
+  if (!existing || existing.userId !== userId) {
+    throw new ConvexError(`Expense group ${id} not found`);
+  }
+
+  const group = validateExpenseGroup(fields);
+  const wallet = await validateExpenseGroupTargets(ctx, userId, group);
+
+  const oldItems = await ctx.db
+    .query("expenses")
+    .withIndex("by_groupId", (q) => q.eq("groupId", id))
+    .collect();
+
+  const oldTotal = oldItems.reduce((sum, item) => sum + item.value, 0);
+  const newTotal = group.items.reduce((sum, item) => sum + item.value, 0);
+
+  if (existing.walletId === group.walletId) {
+    await ctx.db.patch(group.walletId, {
+      balance: wallet.balance + oldTotal - newTotal,
+    });
+  } else {
+    const oldWallet = await ctx.db.get(existing.walletId);
+    if (oldWallet) {
+      await ctx.db.patch(existing.walletId, {
+        balance: oldWallet.balance + oldTotal,
+      });
+    }
+
+    await ctx.db.patch(group.walletId, {
+      balance: wallet.balance - newTotal,
+    });
+  }
+
+  for (const item of oldItems) {
+    const bucket = await ctx.db.get(item.bucketId);
+    if (bucket) {
+      await ctx.db.patch(item.bucketId, {
+        balance: bucket.balance + item.value,
+      });
+    }
+  }
+
+  for (const item of oldItems) {
+    await ctx.db.delete(item._id);
+  }
+
+  await ctx.db.patch(id, {
+    walletId: group.walletId,
+    date: group.date,
+    source: group.source,
+    description: group.description,
+  });
+
+  for (const item of group.items) {
+    await ctx.db.insert("expenses", {
+      userId,
+      walletId: group.walletId,
+      bucketId: item.bucketId,
+      categoryId: item.categoryId,
+      groupId: id,
+      title: item.title,
+      description: item.description || "",
+      value: item.value,
+      source: group.source,
+      date: group.date,
+    });
+
+    const bucket = await ctx.db.get(item.bucketId);
+    if (bucket) {
+      await ctx.db.patch(item.bucketId, {
+        balance: bucket.balance - item.value,
+      });
+    }
+  }
+
+  return id;
+}
+
 export const createExpenseGroup = mutation({
-  args: {
-    walletId: v.id("wallets"),
-    date: v.string(),
-    source: v.string(),
-    description: v.optional(v.string()),
-    items: v.array(expenseGroupItemValidator),
-  },
+  args: expenseGroupArgs,
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
 
-    const source = args.source.trim();
-    if (source.length > 100)
-      throw new ConvexError("Source must be 100 characters or less");
+    return createExpenseGroupForUser(ctx, userId, args);
+  },
+});
 
-    if (args.items.length < 1)
-      throw new ConvexError("At least one item is required");
+export const createExpenseGroupInternal = internalMutation({
+  args: { userId: v.id("users"), ...expenseGroupArgs },
+  handler: async (ctx, args) => {
+    const { userId, ...group } = args;
 
-    const wallet = await ctx.db.get(args.walletId);
-    if (!wallet || wallet.userId !== userId) {
-      throw new ConvexError("Please select a valid wallet");
-    }
-
-    for (const item of args.items) {
-      const title = item.title.trim();
-      if (title.length < 1) throw new ConvexError("Item title is required");
-      if (title.length > 100)
-        throw new ConvexError("Item title must be 100 characters or less");
-
-      const bucket = await ctx.db.get(item.bucketId);
-      if (!bucket || bucket.userId !== userId) {
-        throw new ConvexError("Please select a valid bucket");
-      }
-
-      const category = await ctx.db.get(item.categoryId);
-      if (!category || category.userId !== userId) {
-        throw new ConvexError("Please select a valid category");
-      }
-    }
-
-    const description = args.description?.trim();
-    if (description && description.length > 255)
-      throw new ConvexError("Description must be 255 characters or less");
-
-    const groupId = await ctx.db.insert("expenseGroups", {
-      userId,
-      walletId: args.walletId,
-      date: args.date,
-      source,
-      description: description || undefined,
-    });
-
-    const totalValue = args.items.reduce((sum, item) => sum + item.value, 0);
-
-    for (const item of args.items) {
-      await ctx.db.insert("expenses", {
-        userId,
-        walletId: args.walletId,
-        bucketId: item.bucketId,
-        categoryId: item.categoryId,
-        groupId,
-        title: item.title.trim(),
-        description: item.description?.trim() || "",
-        value: item.value,
-        source,
-        date: args.date,
-      });
-
-      const bucket = await ctx.db.get(item.bucketId);
-      if (bucket) {
-        await ctx.db.patch(item.bucketId, {
-          balance: bucket.balance - item.value,
-        });
-      }
-    }
-
-    await ctx.db.patch(args.walletId, {
-      balance: wallet.balance - totalValue,
-    });
-
-    return groupId;
+    return createExpenseGroupForUser(ctx, userId, group);
   },
 });
 
 export const updateExpenseGroup = mutation({
-  args: {
-    id: v.id("expenseGroups"),
-    walletId: v.id("wallets"),
-    date: v.string(),
-    source: v.string(),
-    description: v.optional(v.string()),
-    items: v.array(expenseGroupItemValidator),
-  },
+  args: { id: v.id("expenseGroups"), ...expenseGroupArgs },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
 
-    const source = args.source.trim();
-    if (source.length > 100)
-      throw new ConvexError("Source must be 100 characters or less");
+    const { id, ...fields } = args;
 
-    if (args.items.length < 1)
-      throw new ConvexError("At least one item is required");
+    return updateExpenseGroupForUser(ctx, userId, id, fields);
+  },
+});
 
-    const existing = await ctx.db.get(args.id);
-    if (!existing || existing.userId !== userId) {
-      throw new ConvexError(`Expense group ${args.id} not found`);
-    }
+export const updateExpenseGroupInternal = internalMutation({
+  args: {
+    userId: v.id("users"),
+    id: v.id("expenseGroups"),
+    ...expenseGroupArgs,
+  },
+  handler: async (ctx, args) => {
+    const { userId, id, ...fields } = args;
 
-    const wallet = await ctx.db.get(args.walletId);
-    if (!wallet || wallet.userId !== userId) {
-      throw new ConvexError("Please select a valid wallet");
-    }
-
-    for (const item of args.items) {
-      const title = item.title.trim();
-      if (title.length < 1) throw new ConvexError("Item title is required");
-      if (title.length > 100)
-        throw new ConvexError("Item title must be 100 characters or less");
-
-      const bucket = await ctx.db.get(item.bucketId);
-      if (!bucket || bucket.userId !== userId) {
-        throw new ConvexError("Please select a valid bucket");
-      }
-
-      const category = await ctx.db.get(item.categoryId);
-      if (!category || category.userId !== userId) {
-        throw new ConvexError("Please select a valid category");
-      }
-    }
-
-    const oldItems = await ctx.db
-      .query("expenses")
-      .withIndex("by_groupId", (q) => q.eq("groupId", args.id))
-      .collect();
-
-    const oldTotal = oldItems.reduce((sum, item) => sum + item.value, 0);
-
-    if (existing.walletId !== args.walletId) {
-      const oldWallet = await ctx.db.get(existing.walletId);
-      if (oldWallet) {
-        await ctx.db.patch(existing.walletId, {
-          balance: oldWallet.balance + oldTotal,
-        });
-      }
-    } else {
-      await ctx.db.patch(args.walletId, {
-        balance: wallet.balance + oldTotal,
-      });
-    }
-
-    for (const item of oldItems) {
-      const bucket = await ctx.db.get(item.bucketId);
-      if (bucket) {
-        await ctx.db.patch(item.bucketId, {
-          balance: bucket.balance + item.value,
-        });
-      }
-    }
-
-    for (const item of oldItems) {
-      await ctx.db.delete(item._id);
-    }
-
-    const description = args.description?.trim();
-    if (description && description.length > 255)
-      throw new ConvexError("Description must be 255 characters or less");
-
-    await ctx.db.patch(args.id, {
-      walletId: args.walletId,
-      date: args.date,
-      source,
-      description: description || undefined,
-    });
-
-    const newTotal = args.items.reduce((sum, item) => sum + item.value, 0);
-
-    for (const item of args.items) {
-      await ctx.db.insert("expenses", {
-        userId,
-        walletId: args.walletId,
-        bucketId: item.bucketId,
-        categoryId: item.categoryId,
-        groupId: args.id,
-        title: item.title.trim(),
-        description: item.description?.trim() || "",
-        value: item.value,
-        source,
-        date: args.date,
-      });
-
-      const bucket = await ctx.db.get(item.bucketId);
-      if (bucket) {
-        await ctx.db.patch(item.bucketId, {
-          balance: bucket.balance - item.value,
-        });
-      }
-    }
-
-    if (existing.walletId !== args.walletId) {
-      await ctx.db.patch(args.walletId, {
-        balance: wallet.balance - newTotal,
-      });
-    } else {
-      const currentWallet = await ctx.db.get(args.walletId);
-      if (currentWallet) {
-        await ctx.db.patch(args.walletId, {
-          balance: currentWallet.balance - newTotal,
-        });
-      }
-    }
-
-    return args.id;
+    return updateExpenseGroupForUser(ctx, userId, id, fields);
   },
 });
 
