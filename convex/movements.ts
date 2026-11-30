@@ -1,8 +1,150 @@
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import { mutation, query } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
 import { requireAuth } from "./auth";
+
+const movementArgs = {
+  walletIdSource: v.optional(v.id("wallets")),
+  walletIdTarget: v.optional(v.id("wallets")),
+  title: v.string(),
+  value: v.number(),
+  date: v.string(),
+};
+
+type MovementFields = {
+  walletIdSource?: Id<"wallets">;
+  walletIdTarget?: Id<"wallets">;
+  title: string;
+  value: number;
+  date: string;
+};
+
+function validateMovement(fields: MovementFields): MovementFields {
+  const title = fields.title.trim();
+  if (title.length < 1 || title.length > 100) {
+    throw new ConvexError("Title must be between 1 and 100 characters");
+  }
+
+  if (fields.value <= 0) throw new ConvexError("Value must be greater than 0");
+
+  if (
+    fields.walletIdSource &&
+    fields.walletIdTarget &&
+    fields.walletIdSource === fields.walletIdTarget
+  ) {
+    throw new ConvexError("Source and target wallets must be different");
+  }
+
+  return { ...fields, title };
+}
+
+async function createMovementForUser(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  fields: MovementFields,
+) {
+  const movement = validateMovement(fields);
+
+  if (movement.walletIdSource) {
+    const sourceWallet = await ctx.db.get(movement.walletIdSource);
+    if (!sourceWallet || sourceWallet.userId !== userId) {
+      throw new ConvexError("Source wallet not found");
+    }
+    await ctx.db.patch(movement.walletIdSource, {
+      balance: sourceWallet.balance - movement.value,
+    });
+  }
+
+  if (movement.walletIdTarget) {
+    const targetWallet = await ctx.db.get(movement.walletIdTarget);
+    if (!targetWallet || targetWallet.userId !== userId) {
+      throw new ConvexError("Target wallet not found");
+    }
+    await ctx.db.patch(movement.walletIdTarget, {
+      balance: targetWallet.balance + movement.value,
+    });
+  }
+
+  return ctx.db.insert("movements", {
+    userId,
+    walletIdSource: movement.walletIdSource,
+    walletIdTarget: movement.walletIdTarget,
+    title: movement.title,
+    value: movement.value,
+    date: movement.date,
+  });
+}
+
+async function updateMovementForUser(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  id: Id<"movements">,
+  fields: MovementFields,
+) {
+  const movement = validateMovement(fields);
+
+  const existing = await ctx.db.get(id);
+  if (!existing || existing.userId !== userId) {
+    throw new ConvexError(`Movement ${id} not found`);
+  }
+
+  // Reverse old movement
+  if (existing.walletIdSource) {
+    const oldSource = await ctx.db.get(existing.walletIdSource);
+    if (oldSource) {
+      await ctx.db.patch(existing.walletIdSource, {
+        balance: oldSource.balance + existing.value,
+      });
+    }
+  }
+
+  if (existing.walletIdTarget) {
+    const oldTarget = await ctx.db.get(existing.walletIdTarget);
+    if (oldTarget) {
+      await ctx.db.patch(existing.walletIdTarget, {
+        balance: oldTarget.balance - existing.value,
+      });
+    }
+  }
+
+  if (movement.walletIdSource) {
+    const sourceWallet = await ctx.db.get(movement.walletIdSource);
+    if (!sourceWallet || sourceWallet.userId !== userId) {
+      throw new ConvexError("Source wallet not found");
+    }
+    await ctx.db.patch(movement.walletIdSource, {
+      balance: sourceWallet.balance - movement.value,
+    });
+  }
+
+  if (movement.walletIdTarget) {
+    const targetWallet = await ctx.db.get(movement.walletIdTarget);
+    if (!targetWallet || targetWallet.userId !== userId) {
+      throw new ConvexError("Target wallet not found");
+    }
+    await ctx.db.patch(movement.walletIdTarget, {
+      balance: targetWallet.balance + movement.value,
+    });
+  }
+
+  await ctx.db.patch(id, {
+    walletIdSource: movement.walletIdSource,
+    walletIdTarget: movement.walletIdTarget,
+    title: movement.title,
+    value: movement.value,
+    date: movement.date,
+  });
+
+  return id;
+}
 
 export const getMovements = query({
   args: { paginationOpts: paginationOptsValidator },
@@ -51,145 +193,89 @@ export const getMovement = query({
   },
 });
 
-export const createMovement = mutation({
+export const getMovementsInternal = internalQuery({
   args: {
-    walletIdSource: v.optional(v.id("wallets")),
-    walletIdTarget: v.optional(v.id("wallets")),
-    title: v.string(),
-    value: v.number(),
-    date: v.string(),
+    userId: v.id("users"),
+    dateFrom: v.optional(v.string()),
+    dateToExclusive: v.optional(v.string()),
+    limit: v.number(),
   },
+  handler: async (ctx, args) => {
+    const movements = await ctx.db
+      .query("movements")
+      .withIndex("by_userId_date", (q) => {
+        const owner = q.eq("userId", args.userId);
+        const from = args.dateFrom ? owner.gte("date", args.dateFrom) : owner;
+
+        return args.dateToExclusive
+          ? from.lt("date", args.dateToExclusive)
+          : from;
+      })
+      .order("desc")
+      .take(args.limit);
+
+    return Promise.all(
+      movements.map(async (movement) => {
+        const [sourceWallet, targetWallet] = await Promise.all([
+          movement.walletIdSource ? ctx.db.get(movement.walletIdSource) : null,
+          movement.walletIdTarget ? ctx.db.get(movement.walletIdTarget) : null,
+        ]);
+
+        return {
+          ...movement,
+          sourceWalletName: sourceWallet?.name ?? null,
+          targetWalletName: targetWallet?.name ?? null,
+        };
+      }),
+    );
+  },
+});
+
+export const getMovementInternal = internalQuery({
+  args: { userId: v.id("users"), id: v.id("movements") },
+  handler: async (ctx, args) => {
+    const movement = await ctx.db.get(args.id);
+
+    if (!movement || movement.userId !== args.userId) return null;
+
+    return movement;
+  },
+});
+
+export const createMovement = mutation({
+  args: movementArgs,
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
 
-    const title = args.title.trim();
-    if (title.length < 1 || title.length > 100) {
-      throw new ConvexError("Title must be between 1 and 100 characters");
-    }
+    return createMovementForUser(ctx, userId, args);
+  },
+});
 
-    if (args.value <= 0) throw new ConvexError("Value must be greater than 0");
+export const createMovementInternal = internalMutation({
+  args: { userId: v.id("users"), ...movementArgs },
+  handler: async (ctx, args) => {
+    const { userId, ...movement } = args;
 
-    if (
-      args.walletIdSource &&
-      args.walletIdTarget &&
-      args.walletIdSource === args.walletIdTarget
-    ) {
-      throw new ConvexError("Source and target wallets must be different");
-    }
-
-    if (args.walletIdSource) {
-      const sourceWallet = await ctx.db.get(args.walletIdSource);
-      if (!sourceWallet || sourceWallet.userId !== userId) {
-        throw new ConvexError("Source wallet not found");
-      }
-      await ctx.db.patch(args.walletIdSource, {
-        balance: sourceWallet.balance - args.value,
-      });
-    }
-
-    if (args.walletIdTarget) {
-      const targetWallet = await ctx.db.get(args.walletIdTarget);
-      if (!targetWallet || targetWallet.userId !== userId) {
-        throw new ConvexError("Target wallet not found");
-      }
-      await ctx.db.patch(args.walletIdTarget, {
-        balance: targetWallet.balance + args.value,
-      });
-    }
-
-    const movementId = await ctx.db.insert("movements", {
-      userId,
-      walletIdSource: args.walletIdSource,
-      walletIdTarget: args.walletIdTarget,
-      title,
-      value: args.value,
-      date: args.date,
-    });
-
-    return movementId;
+    return createMovementForUser(ctx, userId, movement);
   },
 });
 
 export const updateMovement = mutation({
-  args: {
-    id: v.id("movements"),
-    walletIdSource: v.optional(v.id("wallets")),
-    walletIdTarget: v.optional(v.id("wallets")),
-    title: v.string(),
-    value: v.number(),
-    date: v.string(),
-  },
+  args: { id: v.id("movements"), ...movementArgs },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
+    const { id, ...fields } = args;
 
-    const title = args.title.trim();
-    if (title.length < 1 || title.length > 100) {
-      throw new ConvexError("Title must be between 1 and 100 characters");
-    }
+    return updateMovementForUser(ctx, userId, id, fields);
+  },
+});
 
-    if (args.value <= 0) throw new ConvexError("Value must be greater than 0");
+export const updateMovementInternal = internalMutation({
+  args: { userId: v.id("users"), id: v.id("movements"), ...movementArgs },
+  handler: async (ctx, args) => {
+    const { userId, id, ...fields } = args;
 
-    if (
-      args.walletIdSource &&
-      args.walletIdTarget &&
-      args.walletIdSource === args.walletIdTarget
-    ) {
-      throw new ConvexError("Source and target wallets must be different");
-    }
-
-    const existing = await ctx.db.get(args.id);
-    if (!existing || existing.userId !== userId) {
-      throw new ConvexError(`Movement ${args.id} not found`);
-    }
-
-    // Reverse old movement
-    if (existing.walletIdSource) {
-      const oldSource = await ctx.db.get(existing.walletIdSource);
-      if (oldSource) {
-        await ctx.db.patch(existing.walletIdSource, {
-          balance: oldSource.balance + existing.value,
-        });
-      }
-    }
-
-    if (existing.walletIdTarget) {
-      const oldTarget = await ctx.db.get(existing.walletIdTarget);
-      if (oldTarget) {
-        await ctx.db.patch(existing.walletIdTarget, {
-          balance: oldTarget.balance - existing.value,
-        });
-      }
-    }
-
-    if (args.walletIdSource) {
-      const sourceWallet = await ctx.db.get(args.walletIdSource);
-      if (!sourceWallet || sourceWallet.userId !== userId) {
-        throw new ConvexError("Source wallet not found");
-      }
-      await ctx.db.patch(args.walletIdSource, {
-        balance: sourceWallet.balance - args.value,
-      });
-    }
-
-    if (args.walletIdTarget) {
-      const targetWallet = await ctx.db.get(args.walletIdTarget);
-      if (!targetWallet || targetWallet.userId !== userId) {
-        throw new ConvexError("Target wallet not found");
-      }
-      await ctx.db.patch(args.walletIdTarget, {
-        balance: targetWallet.balance + args.value,
-      });
-    }
-
-    await ctx.db.patch(args.id, {
-      walletIdSource: args.walletIdSource,
-      walletIdTarget: args.walletIdTarget,
-      title,
-      value: args.value,
-      date: args.date,
-    });
-
-    return args.id;
+    return updateMovementForUser(ctx, userId, id, fields);
   },
 });
 

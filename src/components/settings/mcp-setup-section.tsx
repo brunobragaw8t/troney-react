@@ -76,9 +76,8 @@ export function McpSetupSection() {
       <p className="mb-4 max-w-2xl text-sm text-secondary-4">
         Create a token above, replace {tokenPlaceholder} in a snippet below,
         then paste it into your agent's config. Agents can list your wallets,
-        buckets, categories, expenses (including expense-group line items) and
-        earnings, and register or update expenses and earnings. Creating expense
-        groups is not supported yet.
+        buckets, categories, expenses, expense groups, earnings and movements,
+        and register or update expenses, expense groups, earnings and movements.
       </p>
 
       <Snippet label="Claude Code" code={claudeCodeCommand} />

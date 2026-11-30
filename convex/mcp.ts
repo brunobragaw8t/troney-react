@@ -91,6 +91,31 @@ function unknownMessage(
     .join(", ")}`;
 }
 
+function resolveMovementWallet(
+  wallets: { _id: Id<"wallets">; name: string }[],
+  wanted: string | undefined,
+  currentId?: Id<"wallets">,
+): { id?: Id<"wallets">; name: string | null } {
+  if (wanted === undefined) {
+    if (!currentId) return { name: null };
+
+    const current = wallets.find((wallet) => wallet._id === currentId);
+    if (!current) return { name: null };
+
+    return { id: current._id, name: current.name };
+  }
+
+  const trimmed = wanted.trim();
+  if (!trimmed) return { name: null };
+
+  const wallet = findByName(wallets, trimmed);
+  if (!wallet) {
+    throw new ConvexError(unknownMessage("wallet", trimmed, wallets));
+  }
+
+  return { id: wallet._id, name: wallet.name };
+}
+
 const dateSchema = z
   .string()
   .refine(isCalendarDate, "Date must be a valid YYYY-MM-DD date");
@@ -450,6 +475,52 @@ export const mcpHandler = httpAction(async (ctx, request) => {
             bucketPercentage: allocation.bucketPercentage,
             value: centsToDecimal(allocation.value),
           })),
+        }));
+      },
+    }),
+    defineTool({
+      name: "list_movements",
+      description:
+        "List registered movements in a date range, latest first. Dates are inclusive YYYY-MM-DD strings. Values are decimal currency. A movement transfers value from a source wallet to a target wallet; either wallet is null when that side was not set (money entering or leaving tracked wallets).",
+      args: z.object({
+        dateFrom: dateSchema.optional().meta({
+          description: "Start date (YYYY-MM-DD), inclusive",
+        }),
+        dateTo: dateSchema.optional().meta({
+          description: "End date (YYYY-MM-DD), inclusive",
+        }),
+        limit: z.number().int().min(1).max(100).optional().meta({
+          description:
+            "Maximum number of movements to return (default 20, max 100)",
+        }),
+      }),
+      handler: async (args) => {
+        if (args.dateTo && args.dateFrom && args.dateTo < args.dateFrom) {
+          throw new ConvexError("dateTo must be on or after dateFrom");
+        }
+
+        const dateToExclusive =
+          args.dateTo && args.dateTo < MAX_DATE
+            ? nextDay(args.dateTo)
+            : undefined;
+
+        const movements = await ctx.runQuery(
+          internal.movements.getMovementsInternal,
+          {
+            userId,
+            dateFrom: args.dateFrom,
+            dateToExclusive,
+            limit: args.limit ?? 20,
+          },
+        );
+
+        return movements.map((movement) => ({
+          id: movement._id,
+          title: movement.title ?? null,
+          value: centsToDecimal(movement.value),
+          date: movement.date,
+          sourceWallet: movement.sourceWalletName,
+          targetWallet: movement.targetWalletName,
         }));
       },
     }),
@@ -920,6 +991,149 @@ export const mcpHandler = httpAction(async (ctx, request) => {
         };
       },
     }),
+    defineTool({
+      name: "register_movement",
+      description:
+        "Register a movement. Source and target wallets are matched by name, case-insensitively; call list_wallets first to get valid names. The value must be positive and decimal currency (32.5 means 32.50). It decreases the source wallet balance and increases the target wallet balance. Either wallet may be omitted: omitting the source only increases the target, omitting the target only decreases the source. Source and target must be different when both are set.",
+      args: z.object({
+        title: z
+          .string()
+          .min(1)
+          .max(100)
+          .meta({ description: "Short description (max 100 characters)" }),
+        value: positiveMoneySchema,
+        date: dateSchema.meta({ description: "Movement date (YYYY-MM-DD)" }),
+        sourceWallet: z.string().optional().meta({
+          description:
+            "Source wallet name. Omit to record money entering tracked wallets",
+        }),
+        targetWallet: z.string().optional().meta({
+          description:
+            "Target wallet name. Omit to record money leaving tracked wallets",
+        }),
+      }),
+      handler: async (args) => {
+        const wallets = await ctx.runQuery(
+          internal.wallets.getWalletsInternal,
+          {
+            userId,
+          },
+        );
+
+        const source = resolveMovementWallet(wallets, args.sourceWallet);
+        const target = resolveMovementWallet(wallets, args.targetWallet);
+
+        if (source.id && target.id && source.id === target.id) {
+          throw new ConvexError("Source and target wallets must be different");
+        }
+
+        const movementId = await ctx.runMutation(
+          internal.movements.createMovementInternal,
+          {
+            userId,
+            walletIdSource: source.id,
+            walletIdTarget: target.id,
+            title: args.title,
+            value: decimalToCents(args.value),
+            date: args.date,
+          },
+        );
+
+        return {
+          id: movementId,
+          title: args.title.trim(),
+          value: args.value,
+          date: args.date,
+          sourceWallet: source.name,
+          targetWallet: target.name,
+        };
+      },
+    }),
+    defineTool({
+      name: "update_movement",
+      description:
+        "Update an existing movement: change its title, value, date, source wallet or target wallet. Only the provided fields change; wallets are matched by name, case-insensitively. Pass an empty string for sourceWallet or targetWallet to clear that side. Use list_movements to find the movement id. Wallet balances are adjusted when the value or wallets change. Source and target must be different when both are set.",
+      args: z.object({
+        id: z.string().min(1).meta({
+          description: "Movement id, as returned by list_movements",
+        }),
+        title: z
+          .string()
+          .min(1)
+          .max(100)
+          .optional()
+          .meta({ description: "New short description (max 100 characters)" }),
+        value: positiveMoneySchema.optional().meta({
+          description: "New positive amount in decimal currency (e.g. 32.5)",
+        }),
+        date: dateSchema.optional().meta({ description: "New movement date" }),
+        sourceWallet: z.string().optional().meta({
+          description:
+            "New source wallet name. Omit to keep the current source. Pass an empty string to clear it",
+        }),
+        targetWallet: z.string().optional().meta({
+          description:
+            "New target wallet name. Omit to keep the current target. Pass an empty string to clear it",
+        }),
+      }),
+      handler: async (args) => {
+        const id = args.id as Id<"movements">;
+
+        const existing = await ctx.runQuery(
+          internal.movements.getMovementInternal,
+          { userId, id },
+        );
+        if (!existing) {
+          throw new ConvexError(`Movement ${args.id} not found`);
+        }
+
+        const wallets = await ctx.runQuery(
+          internal.wallets.getWalletsInternal,
+          {
+            userId,
+          },
+        );
+
+        const source = resolveMovementWallet(
+          wallets,
+          args.sourceWallet,
+          existing.walletIdSource,
+        );
+        const target = resolveMovementWallet(
+          wallets,
+          args.targetWallet,
+          existing.walletIdTarget,
+        );
+
+        if (source.id && target.id && source.id === target.id) {
+          throw new ConvexError("Source and target wallets must be different");
+        }
+
+        const title = (args.title ?? existing.title ?? "").trim();
+        if (!title) throw new ConvexError("Title is required");
+
+        const value = args.value ?? centsToDecimal(existing.value);
+
+        await ctx.runMutation(internal.movements.updateMovementInternal, {
+          userId,
+          id,
+          walletIdSource: source.id,
+          walletIdTarget: target.id,
+          title,
+          value: decimalToCents(value),
+          date: args.date ?? existing.date,
+        });
+
+        return {
+          id: args.id,
+          title,
+          value,
+          date: args.date ?? existing.date,
+          sourceWallet: source.name,
+          targetWallet: target.name,
+        };
+      },
+    }),
   ];
 
   const server = new Server(
@@ -927,7 +1141,7 @@ export const mcpHandler = httpAction(async (ctx, request) => {
     {
       capabilities: { tools: { listChanged: false } },
       instructions:
-        "Troney is a personal finance tracker. Use the list_* tools to look up valid wallet, bucket and category names before registering expenses or earnings. Use register_expense_group or update_expense_group for a single purchase split into several line items; grouped purchases also appear as individual lines in list_expenses (non-null groupId). Earnings are allocated to buckets according to their budgets. All money values in tool inputs and outputs are decimal currency numbers (32.5 means 32.50); dates are YYYY-MM-DD strings.",
+        "Troney is a personal finance tracker. Use the list_* tools to look up valid wallet, bucket and category names before registering expenses, earnings or movements. Use register_expense_group or update_expense_group for a single purchase split into several line items; grouped purchases also appear as individual lines in list_expenses (non-null groupId). Earnings are allocated to buckets according to their budgets. Movements transfer money from a source wallet to a target wallet; either side may be omitted. All money values in tool inputs and outputs are decimal currency numbers (32.5 means 32.50); dates are YYYY-MM-DD strings.",
     },
   );
 
