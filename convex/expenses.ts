@@ -21,14 +21,14 @@ export const getExpenses = query({
 
     const results = await ctx.db
       .query("expenses")
-      .withIndex("by_userId_date", (q) => q.eq("userId", userId))
+      .withIndex("by_userId_groupId_date", (q) =>
+        q.eq("userId", userId).eq("groupId", undefined),
+      )
       .order("desc")
       .paginate(args.paginationOpts);
 
-    const standalone = results.page.filter((e) => !e.groupId);
-
     const page = await Promise.all(
-      standalone.map(async (expense) => {
+      results.page.map(async (expense) => {
         const [wallet, bucket, category] = await Promise.all([
           ctx.db.get(expense.walletId),
           ctx.db.get(expense.bucketId),

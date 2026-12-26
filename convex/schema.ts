@@ -63,6 +63,7 @@ export default defineSchema({
   })
     .index("by_userId", ["userId"])
     .index("by_userId_date", ["userId", "date"])
+    .index("by_userId_groupId_date", ["userId", "groupId", "date"])
     .index("by_userId_idempotencyKey", ["userId", "idempotencyKey"])
     .index("by_walletId", ["walletId"])
     .index("by_bucketId", ["bucketId"])
